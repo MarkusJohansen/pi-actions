@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflow YAML
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          for p in sorted(Path(".github/workflows").glob("*.yml")):
+              data = yaml.safe_load(p.read_text())
+              assert isinstance(data, dict) and "jobs" in data, f"invalid workflow: {p}"
+              print(f"OK: {p}")
+          PY

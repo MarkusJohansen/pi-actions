@@ -1,0 +1,133 @@
+# Shared reusable workflow: build arm64 Docker image(s), push to GHCR with
+# :main and :sha-<7> tags, and trigger forced-command pi-deploy over SSH.
+name: deploy-app
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App folder name under /opt/apps on the Pi (^[a-z0-9-]+$)
+        required: true
+        type: string
+      image:
+        description: Lowercase GHCR image path (e.g. ghcr.io/markusjohansen/pappligaen)
+        required: true
+        type: string
+      ref:
+        description: Git ref or commit SHA to build (defaults to caller's github.sha)
+        required: false
+        default: ""
+        type: string
+      context:
+        description: Primary Docker build context
+        required: false
+        default: "."
+        type: string
+      extra_context:
+        description: Optional second Docker build context (for two-container apps)
+        required: false
+        default: ""
+        type: string
+      extra_image:
+        description: Optional second lowercase GHCR image path (required when extra_context is set)
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: Target Docker platform(s)
+        required: false
+        default: "linux/arm64"
+        type: string
+      runs_on:
+        description: Runner label (use ubuntu-24.04-arm for public repos, ubuntu-latest for private)
+        required: false
+        default: "ubuntu-latest"
+        type: string
+      pi_host:
+        description: Deploy SSH host
+        required: false
+        default: "pi.markusjohansen.no"
+        type: string
+    secrets:
+      PI_DEPLOY_KEY:
+        required: true
+      PI_KNOWN_HOSTS:
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - name: Validate inputs
+        env:
+          APP: ${{ inputs.app }}
+          EXTRA_CONTEXT: ${{ inputs.extra_context }}
+          EXTRA_IMAGE: ${{ inputs.extra_image }}
+        run: |
+          case "$APP" in
+            ""|*[!a-z0-9-]*)
+              echo "invalid app name '$APP'; must match ^[a-z0-9-]+$" >&2
+              exit 2
+              ;;
+          esac
+          if [ -n "$EXTRA_CONTEXT" ] && [ -z "$EXTRA_IMAGE" ]; then
+            echo "extra_image is required when extra_context is set" >&2
+            exit 2
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Compute immutable image tag
+        run: echo "TAG=sha-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push primary image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: |
+            ${{ inputs.image }}:main
+            ${{ inputs.image }}:${{ env.TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push secondary image
+        if: inputs.extra_context != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.extra_context }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: |
+            ${{ inputs.extra_image }}:main
+            ${{ inputs.extra_image }}:${{ env.TAG }}
+          cache-from: type=gha,scope=extra
+          cache-to: type=gha,mode=max,scope=extra
+
+      - name: Deploy to Pi via forced-command SSH
+        env:
+          APP: ${{ inputs.app }}
+          PI_HOST: ${{ inputs.pi_host }}
+          DEPLOY_KEY: ${{ secrets.PI_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PI_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/pi && chmod 600 ~/.ssh/pi
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s' "$GHCR_TOKEN" | ssh -i ~/.ssh/pi -o IdentitiesOnly=yes "deploy@$PI_HOST" "$APP $TAG"
